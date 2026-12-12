@@ -1,146 +1,111 @@
 # Maya Charge
 
-Battery indicator for LAMZU Maya on Linux, with a Noctalia bar widget.
-The battery reader is written in Rust and communicates through hidraw.
+Read the battery level of a LAMZU Maya on Linux, from the terminal or the Noctalia bar.
 
-- Checks the battery every 5 seconds; click to refresh.
-- Shows the charge percentage, charging state and voltage.
-- Uses the current theme, with a low-battery warning at 20%.
-- Shares one reader across all monitors and updates the UI only when values change.
-- Shows `—` when the mouse is asleep, disconnected or unavailable.
-- Keeps the kernel input drivers attached.
+![Widget examples: 87% on battery, 42% charging, 15% low and offline](docs/indicator.svg)
 
-## Compatibility
+Hover for voltage and charging status. Click to refresh. The widget uses your
+theme’s warning color at 20% or less. A dash means no reading, not an empty battery.
 
-Linux with Noctalia 5.3 or newer. The reader targets the CompX protocol used by
-these USB IDs:
+The reader talks to the **LAMZU Pro 1K receiver** (`3554:f50d`) via `hidraw`.
+It also looks for `3554:f50f` over USB, but cable mode is untested. Maya X and
+other receivers are not supported.
 
-| Device | USB ID |
-| --- | --- |
-| LAMZU Pro 1K receiver | `3554:f50d` |
-| Cable connection | `3554:f50f` |
+## Install with Noctalia
 
-The cable mode and firmware compatibility still need hardware testing.
-Maya X and other receiver variants are not supported. The correct hidraw
-interface is discovered automatically after each reconnect.
-
-## Install
-
-Requirements: Rust with Cargo, Python 3.11+, Noctalia and udev.
-Python is used only for installation and development tools.
+You’ll need Rust with Cargo, Python 3.11+, udev and a running Noctalia 5.3+
+session. Run the installer as your regular user:
 
 ```sh
-cargo fetch --locked
+git clone https://github.com/z1k1z/maya-charge.git
+cd maya-charge
 bash install.sh
 ```
 
-Run the installer as your regular user. It builds the release binary, installs
-the plugin and enables it in Noctalia. `sudo` is needed only to install or update
-the udev rule. Running the same command again updates an existing installation.
+Run the same script after `git pull` to update. Only the udev rule needs
+`sudo`, and only when it changes. The plugin starts with Noctalia. One reader
+checks the mouse every five seconds across all monitors; there’s no extra daemon.
 
-The installer currently expects a bar named `default` with a `group:g1` entry
-in its `start` list. It places the indicator immediately after that group:
+### Bar placement
 
-```toml
-[bar.default]
-start = ["launcher", "clock", "spacer_1", "group:g1", "mouse_charge"]
+The installer uses `[bar.default]` or the only bar in `config.toml`. It picks
+the first available list in this order: `start`, `end`, `center`. It inserts
+the widget after `group:g1` if present, otherwise at the end of the list.
+Updates leave an existing widget in place.
 
-[widget.mouse_charge]
-type = "local/mouse-charge:battery"
-```
-
-For other layouts, install the plugin files and add the widget through Noctalia's
-bar settings, or adjust the placement in `scripts/configure.py`.
-The executable and plugin ID remain `mouse-charge` and `local/mouse-charge`
-for compatibility with existing installations.
-
-Config changes preserve unrelated settings and create timestamped `.bak` files.
-To preview the changes without applying them:
+To choose a different position on first install, use the bar name from your config:
 
 ```sh
-python scripts/configure.py
+bash install.sh --preview --bar laptop --section end
+bash install.sh --bar laptop --section end
 ```
 
-Preview files are written to `target/noctalia-preview/`.
-An unknown-widget warning before the plugin is installed is expected.
+`--preview` writes proposed files to `target/noctalia-preview/` without building,
+installing or changing your settings. Noctalia may warn about the local widget
+type during validation. The installer backs up each changed file beside the original.
+If you manage your config through symlinks, apply the preview changes manually.
 
-The enabled plugin starts with Noctalia. Configure Noctalia to start with your
-Wayland session if it is not already in your compositor's autostart settings.
-No separate daemon or systemd service is needed.
+## Terminal
 
-## Usage
+The installer puts `mouse-charge` in `~/.local/bin`. For a **CLI-only** install,
+run these commands from the repository instead. No Python or Noctalia required.
 
 ```sh
-~/.local/bin/mouse-charge
-~/.local/bin/mouse-charge --json
-~/.local/bin/mouse-charge --diagnose
+cargo install --locked --path . --root "$HOME/.local"
+sudo install -m 0644 udev/70-lamzu-maya-battery.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
 ```
 
-`--json` emits a result even on failure. Missing battery readings use
-`"percent": null`; a measured empty battery uses `0`. Exit codes are `0` for
-a successful query or an offline mouse, `1` for a device error and `2` for
-invalid arguments.
-
-If access is denied, reconnect the receiver after installing the udev rule.
-For timeouts, wake the mouse and close any vendor configuration software that
-may be using the same device.
-
-## Resource usage
-
-The reader runs briefly for each query and exits between polls. It does not
-write a cache or keep a device handle open. USB replies use blocking `poll()`
-with a one-second timeout per command. Queries never overlap.
-
-Measure the reader on your hardware with:
+Reconnect the receiver, wake the mouse and try:
 
 ```sh
-python scripts/benchmark.py
+mouse-charge              # battery level, charging state and voltage
+mouse-charge --percent    # a number from 0 to 100, without the % sign
+mouse-charge --json       # readings and widget fields
+mouse-charge --diagnose   # HID interface selection and connection errors
 ```
 
-The benchmark makes 12 queries at five-second intervals and reports CPU time,
-elapsed time and successful/error counts. It does not measure Noctalia rendering
-or the effect of polling on the mouse's sleep behaviour and battery life.
+`--json` always prints an object for a device query. Read `status` before
+using `percent`, `charging` or `millivolts`. All three are `null` when the
+status is `offline` (the receiver reports no mouse) or `error` (the query failed).
+
+Exit codes: `0` for a reading or an offline mouse, `1` for a device error,
+`2` for invalid arguments. `--percent` is stricter: if there’s no reading,
+it exits `1` and leaves stdout empty.
+
+If access is denied, reconnect the receiver after installing the rule. For a
+timeout, wake the mouse and close any vendor software using the receiver.
 
 ## Uninstall
 
-Remove the widget from the bar and disable the plugin:
-
 ```sh
-python scripts/configure.py --apply --remove
+python3 scripts/configure.py --remove --apply
 noctalia msg plugins disable local/mouse-charge
 noctalia msg config-reload
 ```
 
-Installed files can then be removed from:
-
-- `~/.local/bin/mouse-charge`
-- `$XDG_DATA_HOME/noctalia/plugins/mouse-charge/` (default: `~/.local/share/`)
-- `/etc/udev/rules.d/70-lamzu-maya-battery.rules`
-
-Reload udev rules after removing the rule file: `sudo udevadm control --reload-rules`.
+Remove `~/.local/bin/mouse-charge` and the `noctalia/plugins/mouse-charge/`
+directory under `$XDG_DATA_HOME` (normally `~/.local/share`). If nothing else
+needs the rule, remove `/etc/udev/rules.d/70-lamzu-maya-battery.rules` and run
+`sudo udevadm control --reload-rules`.
 
 ## Development
 
 ```sh
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --check
-python -m unittest discover -s tests -v
-lua tests/plugin.lua
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+python3 -m unittest discover -s tests -v
+lua5.4 tests/plugin.lua
 noctalia plugins lint noctalia
 bash -n install.sh
 ```
 
-Tests cover packet framing, response parsing, timeouts, device selection,
-config preservation and widget lifecycle. Transport tests use a packet pipe;
-widget tests use a local Noctalia API mock. They do not replace hardware tests.
+The tests use a packet pipe and a mock Noctalia runtime. To measure a real
+receiver, run `cargo build --release --locked` followed by
+`python3 scripts/benchmark.py`. It samples the CLI 12 times at five-second
+intervals. Check the status counts before interpreting the timings.
 
-## References
-
-- [CompX battery protocol](https://gist.github.com/Deamhan/a4cd8f7122510e3c301952313dc661e8)
-- [Noctalia plugin documentation](https://docs.noctalia.dev/noctalia/v5.3.0/plugins/)
-- [Noctalia runtime API](https://docs.noctalia.dev/noctalia/v5.3.0/plugins/development/runtime-api/)
-
-## License
-
-[MIT](LICENSE)
+[CompX protocol](https://gist.github.com/Deamhan/a4cd8f7122510e3c301952313dc661e8) ·
+[Noctalia plugin API](https://docs.noctalia.dev/noctalia/v5.3.0/plugins/development/runtime-api/) ·
+[MIT license](LICENSE)

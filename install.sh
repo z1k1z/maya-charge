@@ -1,16 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+options=()
+preview=false
+while (( $# )); do
+    case "$1" in
+        --bar|--section)
+            [[ $# -ge 2 && $2 != -* ]] || { echo "Укажи значение для $1" >&2; exit 2; }
+            options+=("$1" "$2")
+            shift 2 ;;
+        --preview) preview=true; shift ;;
+        -h|--help)
+            echo 'bash install.sh [--preview] [--bar NAME] [--section start|center|end]'
+            exit 0 ;;
+        *) echo "Неизвестный параметр: $1. См. bash install.sh --help" >&2; exit 2 ;;
+    esac
+done
 if (( EUID == 0 )); then
     echo 'Запусти bash install.sh от обычного пользователя, без sudo.' >&2
     exit 1
 fi
-for tool in cargo python noctalia; do
+for tool in python3 noctalia; do
     command -v "$tool" >/dev/null || { echo "Не найден $tool" >&2; exit 1; }
 done
-cargo build --release --locked --offline
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo 'Нужен Python 3.11+' >&2; exit 1; }
 noctalia plugins lint ./noctalia
-python scripts/configure.py
+python3 scripts/configure.py "${options[@]}"
+if "$preview"; then exit 0; fi
+cargo build --release --locked --target-dir target
 
 # Updates do not need sudo or another udev trigger when the rule is unchanged.
 if ! cmp -s udev/70-lamzu-maya-battery.rules /etc/udev/rules.d/70-lamzu-maya-battery.rules; then
@@ -30,7 +47,7 @@ for file in plugin.toml widget.luau service.luau; do
     install -m 0644 "noctalia/$file" "$plugin_dir/$file.new"
     mv -f -- "$plugin_dir/$file.new" "$plugin_dir/$file"
 done
-python scripts/configure.py --apply
+python3 scripts/configure.py --apply "${options[@]}"
 noctalia msg config-reload
 noctalia msg plugins enable local/mouse-charge
 noctalia msg config-reload

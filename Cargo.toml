@@ -3,6 +3,7 @@ name = "mouse-charge"
 version = "0.1.1"
 edition = "2024"
 description = "LAMZU Maya battery reader for Linux and Noctalia"
+repository = "https://github.com/z1k1z/maya-charge"
 license = "MIT"
 
 [dependencies]

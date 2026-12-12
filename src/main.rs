@@ -48,9 +48,8 @@ fn battery_reply(bytes: &[u8]) -> Result<Battery> {
 
 // Match the vendor output collection observed on this receiver, not the mouse
 // motion/keyboard endpoints. hidraw writes keep the kernel drivers attached.
-fn supported(uevent: &str, descriptor: &[u8]) -> bool {
-    supported_id(uevent)
-        && descriptor.windows(3).any(|w| w == [0x06, 0x02, 0xff])
+fn supported_descriptor(descriptor: &[u8]) -> bool {
+    descriptor.windows(3).any(|w| w == [0x06, 0x02, 0xff])
         && descriptor.windows(2).any(|w| w == [0x85, REPORT])
         && descriptor.windows(2).any(|w| w == [0x95, 0x10])
         && descriptor.windows(2).any(|w| w == [0x91, 0x00])
@@ -64,9 +63,10 @@ fn supported_id(uevent: &str) -> bool {
     )
 }
 
-fn discover(root: &Path) -> Result<Vec<PathBuf>> {
+fn discover(root: &Path, diagnose: bool) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
-    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+    let mut matched = false;
+    for entry in fs::read_dir(root).map_err(|error| format!("{}: {error}", root.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let base = entry.path().join("device");
         let uevent = fs::read_to_string(base.join("uevent")).unwrap_or_default();
@@ -74,10 +74,21 @@ fn discover(root: &Path) -> Result<Vec<PathBuf>> {
         if !supported_id(&uevent) {
             continue;
         }
-        let descriptor = fs::read(base.join("report_descriptor")).unwrap_or_default();
-        if supported(&uevent, &descriptor) {
-            found.push(Path::new("/dev").join(entry.file_name()));
+        matched = true;
+        let path = Path::new("/dev").join(entry.file_name());
+        match fs::read(base.join("report_descriptor")) {
+            Ok(descriptor) if supported_descriptor(&descriptor) => found.push(path),
+            Ok(_) if diagnose => eprintln!("{}: другой HID-интерфейс", path.display()),
+            Err(error) if diagnose => eprintln!("{}: дескриптор: {error}", path.display()),
+            _ => {}
         }
+    }
+    if found.is_empty() {
+        return Err(if matched {
+            "Устройство LAMZU найдено, но интерфейс батареи недоступен".into()
+        } else {
+            "Устройство LAMZU 3554:f50d/f50f не найдено".into()
+        });
     }
     found.sort();
     Ok(found)
@@ -175,21 +186,43 @@ fn read_device(path: &Path) -> Result<Option<Battery>> {
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
-        .map_err(|e| {
-            format!(
-                "{}: {e}. Проверь udev-права и доступ к /dev/hidraw",
-                path.display()
-            )
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => {
+                format!("{error}. Проверь правило udev и переподключи ресивер")
+            }
+            io::ErrorKind::NotFound => format!("{error}. Проверь подключение ресивера"),
+            _ => error.to_string(),
         })?;
     // SAFETY: valid fd; lock is released automatically when the file closes.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("Мышь уже опрашивается другим экземпляром mouse-charge".into());
+        let error = io::Error::last_os_error();
+        return Err(if error.kind() == io::ErrorKind::WouldBlock {
+            "Мышь уже опрашивается другим экземпляром mouse-charge".into()
+        } else {
+            format!("Не удалось заблокировать устройство: {error}")
+        });
     }
     let mut nonce = [0u8; 4];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut nonce))
         .map_err(|e| e.to_string())?;
     query(&mut Hid(file), nonce)
+}
+
+fn describe(battery: Option<&Battery>, detail: &str) -> String {
+    match battery {
+        Some(reading) => format!(
+            "LAMZU Maya: {}%\n{}\nНапряжение: {} мВ",
+            reading.percent,
+            if reading.charging {
+                "Заряжается"
+            } else {
+                "Работает от батареи"
+            },
+            reading.millivolts
+        ),
+        None => format!("LAMZU Maya\n{detail}"),
+    }
 }
 
 fn output(status: &str, battery: Option<&Battery>, detail: &str) -> Value {
@@ -202,76 +235,92 @@ fn output(status: &str, battery: Option<&Battery>, detail: &str) -> Value {
         Some(_) => "secondary",
         None => "on_surface_variant",
     };
-    let tooltip = battery
-        .map(|b| {
-            format!(
-                "LAMZU Maya: {}%\n{}\nНапряжение: {} мВ\nНажми для обновления",
-                b.percent,
-                if b.charging {
-                    "Заряжается"
-                } else {
-                    "Работает от батареи"
-                },
-                b.millivolts
-            )
-        })
-        .unwrap_or_else(|| format!("LAMZU Maya\n{detail}\nНажми для обновления"));
-    json!({ "status": status, "text": text, "glyph": if status == "offline" { "mouse-off" } else { "mouse" },
-        "color": color, "tooltip": tooltip, "percent": battery.map(|b| b.percent),
-        "charging": battery.map(|b| b.charging), "millivolts": battery.map(|b| b.millivolts) })
+    json!({
+        "status": status,
+        "text": text,
+        "glyph": if battery.is_some() { "mouse" } else { "mouse-off" },
+        "color": color,
+        "tooltip": format!("{}\nНажми для обновления", describe(battery, detail)),
+        "percent": battery.map(|reading| reading.percent),
+        "charging": battery.map(|reading| reading.charging),
+        "millivolts": battery.map(|reading| reading.millivolts),
+    })
 }
 
-fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if args == ["--help"] || args == ["-h"] {
-        println!(
-            "mouse-charge [--json | --diagnose]\nЧтение батареи LAMZU Maya (3554:f50d/f50f). Без аргументов — текст."
-        );
-        return;
+fn read_battery(diagnose: bool) -> Result<Option<Battery>> {
+    let devices = discover(Path::new("/sys/class/hidraw"), diagnose)?;
+    let mut errors = Vec::new();
+    let mut offline = false;
+    for device in devices {
+        if diagnose {
+            eprintln!("{}: запрос заряда", device.display());
+        }
+        match read_device(&device) {
+            Ok(Some(reading)) => return Ok(Some(reading)),
+            Ok(None) => offline = true,
+            Err(error) => errors.push(format!("{}: {error}", device.display())),
+        }
     }
-    if !args.is_empty() && args != ["--json"] && args != ["--diagnose"] {
-        eprintln!("Неизвестные аргументы. Используй --help");
-        std::process::exit(2);
+    if offline {
+        Ok(None)
+    } else {
+        Err(errors.join("\n"))
     }
-    let result = discover(Path::new("/sys/class/hidraw")).and_then(|devices| {
-        if args == ["--diagnose"] {
-            eprintln!("Подходящие HID-интерфейсы: {devices:?}");
+}
+
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mode = args.first().and_then(|argument| argument.to_str());
+    if args.len() > 1 || (!args.is_empty() && mode.is_none()) {
+        eprintln!("Неверные параметры. См. --help");
+        return ExitCode::from(2);
+    }
+    match mode {
+        Some("-h" | "--help") => {
+            println!(
+                "mouse-charge [--percent | --json | --diagnose]\n\n\
+                 Заряд LAMZU Maya (3554:f50d/f50f). Без параметров — текст.\n\
+                 --percent   Только число от 0 до 100, без знака %\n\
+                 --json      Данные для виджета, включая ошибки\n\
+                 --diagnose  Показать найденные HID-интерфейсы\n\
+                 --version   Версия программы"
+            );
+            return ExitCode::SUCCESS;
         }
-        if devices.is_empty() {
-            return Err("Ресивер LAMZU 3554:f50d/f50f не найден".into());
+        Some("-V" | "--version") => {
+            println!("mouse-charge {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
         }
-        let mut errors = Vec::new();
-        let mut offline = false;
-        for device in devices {
-            match read_device(&device) {
-                Ok(Some(b)) => return Ok(Some(b)),
-                Ok(None) => offline = true,
-                Err(e) => errors.push(e),
-            }
+        None | Some("--percent" | "--json" | "--diagnose") => {}
+        _ => {
+            eprintln!("Неверные параметры. См. --help");
+            return ExitCode::from(2);
         }
-        if offline {
-            Ok(None)
-        } else {
-            Err(errors.join("\n"))
-        }
-    });
-    let value = match &result {
-        Ok(Some(b)) => output("ok", Some(b), ""),
-        Ok(None) => output(
+    }
+    let result = read_battery(mode == Some("--diagnose"));
+    let (status, battery, detail) = match &result {
+        Ok(Some(reading)) => ("ok", Some(reading), ""),
+        Ok(None) => (
             "offline",
             None,
             "Мышь спит, выключена или вне зоны действия",
         ),
-        Err(e) => output("error", None, e),
+        Err(error) => ("error", None, error.as_str()),
     };
-    if args == ["--json"] {
-        println!("{value}");
-    } else {
-        println!("{}", value["tooltip"].as_str().unwrap());
+    match mode {
+        Some("--json") => println!("{}", output(status, battery, detail)),
+        Some("--percent") => match battery {
+            Some(reading) => println!("{}", reading.percent),
+            None => {
+                eprintln!("{detail}");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ if result.is_err() => eprintln!("{}", describe(battery, detail)),
+        _ => println!("{}", describe(battery, detail)),
     }
-    if result.is_err() {
-        std::process::exit(1);
-    }
+    ExitCode::from(u8::from(result.is_err()))
 }
 
 #[cfg(test)]
@@ -412,8 +461,37 @@ mod tests {
     #[test]
     fn discovery_rejects_other_hardware_and_motion_interface() {
         let descriptor = [0x06, 0x02, 0xff, 0x85, 8, 0x95, 0x10, 0x91, 0];
-        assert!(supported("HID_ID=0003:00003554:0000F50D\n", &descriptor));
-        assert!(!supported("HID_ID=0003:000036B0:0000352F\n", &descriptor));
-        assert!(!supported("HID_ID=0003:00003554:0000F50D\n", &[5, 1, 9, 2]));
+        assert!(supported_id("HID_ID=0003:00003554:0000F50D\n"));
+        assert!(supported_id("HID_ID=0003:00003554:0000F50F\n"));
+        assert!(!supported_id("HID_ID=0003:000036B0:0000352F\n"));
+        assert!(supported_descriptor(&descriptor));
+        assert!(!supported_descriptor(&[5, 1, 9, 2]));
+    }
+
+    #[test]
+    fn charging_takes_priority_over_low_battery() {
+        let mut reading = Battery {
+            percent: 20,
+            charging: false,
+            millivolts: 3750,
+        };
+        assert_eq!(output("ok", Some(&reading), "")["color"], "error");
+        reading.charging = true;
+        let data = output("ok", Some(&reading), "");
+        assert_eq!(data["color"], "primary");
+        assert_eq!(data["text"], "20% ⚡");
+        assert_eq!(data["millivolts"], 3750);
+        assert!(!describe(Some(&reading), "").contains("Нажми"));
+    }
+
+    #[test]
+    fn zero_is_distinct_from_offline() {
+        let empty = battery_reply(&reply(BATTERY, 0)).unwrap();
+        assert_eq!(output("ok", Some(&empty), "")["percent"], 0);
+        let offline = output("offline", None, "Нет связи");
+        assert_eq!(offline["glyph"], "mouse-off");
+        for field in ["percent", "charging", "millivolts"] {
+            assert!(offline[field].is_null());
+        }
     }
 }
